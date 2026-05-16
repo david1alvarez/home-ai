@@ -46,15 +46,19 @@ When asked to implement or review work for a given phase N:
 4. Pull in `conventions.md`, `architecture.md`, `repo-layout.md` only when the section actually needs them. Most sections refer to specific tables (e.g., the VLAN map, the listening-ports table) rather than the whole reference doc.
 5. Treat transition files as **immutable session checkpoints**. Changing one requires auditing every dependent section to prevent expectation drift — the `section-0-1-transition.md` placeholder originally captured this rule and it still applies.
 
+## Branch and PR workflow
+
+All Claude-proposed changes to plan documents go through a PR flow:
+
+1. **Working branch:** `claude`. Claude makes all edits and commits on this branch. Do not commit directly to `main`.
+2. **PR target:** `main`. Open a GitHub PR from `claude` → `main` for operator review and discussion. The PR description should summarize what changed and why.
+3. **Operator review:** Plan changes are discussed out of band before merging. The PR is the written record of the proposal.
+4. **After merge:** Claude rebases or resets `claude` to `main` before starting the next change set. Do not accumulate unrelated changes across multiple sessions on the same branch.
+5. **Assessment documents** (`project-plan/*-assessment.md`) are a recognized file type for design checkpoint documents that are not phase sections or transition files. They follow the same `<name>-assessment.md` naming convention and are proposed via PR like any other plan change.
+
+One consequence of the single-source-of-truth rule: if a PR amends a `project-plan/` breakout file, the same amendment must also be applied to `project-overview/zerotrust-claw-build-plan-v6.md` in the same commit. PRs that drift the breakouts from v6 will not be merged.
+
 ## Editing rules
 
 - **Single source of truth:** `project-overview/zerotrust-claw-build-plan-v6.md`. v6 has been thoroughly vetted (regression analysis v1 → v6 + transposition review against `project-plan/`); treat it as authoritative. The split files in `project-plan/` are derivations. If they drift from v6, the v6 file wins until reconciled.
-- **The `project-plan/` breakouts must stay aligned with v6.** Any alteration to a breakout file — content edits, restructuring, splitting, merging, renaming — must be verified against the full v6 plan first. Confirm the change either (a) reflects v6 verbatim, or (b) is a deliberate v6 amendment that gets applied to v6 in the same change. Drift between v6 and the breakouts is a regression, not a refactor.
-- **`project-overview/v1.md` through `v5.md` are read-only.** They are historical record and must not be modified. The regression analysis (`regression-analysis.md`) is the canonical summary of what changed across v1–v6; refer to it instead of re-deriving from the older versions.
-- **Do not edit `README.md`'s authors or copyright block** without explicit operator approval.
-- **Keep cross-references symbolic.** When a section refers to another phase's content, link to the file (`see section-7c.md`) rather than v6's section numbers (`§14`). The split files do not preserve v6's `§N` numbering as link targets.
-- **Don't create new top-level files in `project-plan/`** without first proposing the addition. The structure is `<reference-name>.md`, `section-N.md`, `section-N-M-transition.md`, `<appendix-name>.md`.
-
-## Known artifacts
-
-- A stray `~/` directory exists at the repo root, containing only `.nvm/`. It's the result of a misquoted shell command (literal `~/` path passed to a tool that expanded it as a directory). Not part of the project; safe to delete out of band, but not in scope for documentation work.
+- **The `project-plan/` breakouts must stay aligned with v6.** Any alteration to a breakout file — content edits, restructuring, splitting, merging, renaming — must be verified against the full v6 plan first. Confirm the change either (a) reflects v6 verbatim, or (b) is a deliberate v6 amendm

@@ -106,7 +106,27 @@ impl ApprovalManager {
     pub async fn deny_response(&self, request_id: Uuid, message: Option<String>)
         -> anyhow::Result<()>;
 
-    /// Periodic sweep — flips expired rows, fires Expired to all waiters.
+    /// Periodic sweep — flips expired rows, fires Expired to all waiters,
+    /// sends reminder and expiry notifications. Called every
+    /// `sweep_interval_secs` (default 60s).
+    ///
+    /// In a single sweep pass:
+    /// 1. **Reminder pass** — SELECT rows WHERE phase IN ('req_pending',
+    ///    'resp_pending') AND reminder_sent_at IS NULL AND
+    ///    created_at <= now() - reminder_after_secs. For each: publish ntfy
+    ///    reminder, then UPDATE reminder_sent_at = now(). Reminder publish
+    ///    failure is logged and not retried in this pass (next sweep catches
+    ///    it because reminder_sent_at is still NULL).
+    /// 2. **Expiry pass** — SELECT rows WHERE phase IN ('req_pending',
+    ///    'resp_pending') AND expires_at <= now(). For each: UPDATE phase =
+    ///    'expired', fire all waiters with `ApprovalEvent::Expired`, publish
+    ///    ntfy expiry notification. Expiry publish failure is logged; the
+    ///    waiter fires regardless (OpenClaw gets 408; user is just not
+    ///    notified).
+    ///
+    /// Both passes run in the same sweep invocation. Order matters:
+    /// reminder pass first so a row that ages through both thresholds in one
+    /// interval gets a reminder notification before the expiry notification.
     pub async fn sweep_expirations(&self) -> anyhow::Result<()>;
 
     /// On startup: re-publish pending notifications that predate the last
@@ -176,9 +196,12 @@ CREATE TABLE approvals (
     request_body  BLOB NOT NULL,
     response_body BLOB,
     deny_message  TEXT,
+    decided_by    TEXT,         -- 'operator' in v1; extensible for multi-approver
+    decision_reason TEXT,       -- optional free-text justification recorded on approve/deny
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     expires_at    TEXT NOT NULL,
+    reminder_sent_at TEXT,      -- NULL until first reminder fires; prevents duplicate sends
     notification_id_request  TEXT,
     notification_id_response TEXT
 );
@@ -187,9 +210,13 @@ CREATE INDEX idx_approvals_phase       ON approvals(phase);
 CREATE INDEX idx_approvals_content     ON approvals(content_hash, created_at);
 CREATE INDEX idx_approvals_expires_at  ON approvals(expires_at)
     WHERE phase IN ('req_pending', 'resp_pending');
+CREATE INDEX idx_approvals_reminder    ON approvals(reminder_sent_at, created_at)
+    WHERE phase IN ('req_pending', 'resp_pending');
 ```
 
 `request_body` stores the canonicalized bytes (stream:false, sorted keys) that go upstream. The user approves what gets sent. `response_body` stores the full buffered response.
+
+`decided_by` and `decision_reason` are written by the webhook handler on every approve/deny transition. In v1, `decided_by` is always `"operator"` (single-user system, token auth). The fields are present from day one so the schema does not need migration when multi-approver support is added later. `reminder_sent_at` is `NULL` on creation and set to the UTC timestamp of the first reminder notification; the sweep uses this to guarantee at-most-one reminder per pending row.
 
 ## 14.4 Webhook handlers — `src/api/approval.rs`
 
@@ -212,6 +239,7 @@ async fn approve_request(
     State(state): State<AppState>,
     Path(request_id): Path<Uuid>,
     Query(params): Query<TokenQuery>,
+    body: Option<Json<ApproveBody>>,
 ) -> Result<Json<ApprovalAck>, ApiError>;
 
 async fn deny_request(
@@ -227,13 +255,18 @@ async fn deny_request(
 struct TokenQuery { token: String }
 
 #[derive(Deserialize)]
-struct DenyBody { message: Option<String> }
+struct ApproveBody { reason: Option<String> }
+
+#[derive(Deserialize)]
+struct DenyBody { message: Option<String>, reason: Option<String> }
 
 #[derive(Serialize)]
 struct ApprovalAck {
     request_id: Uuid,
     new_phase: ApprovalPhase,
 }
+
+All four approve/deny handlers write `decided_by = "operator"` and `decision_reason` (from the optional JSON body) to the row on the same transaction as the phase transition. If the JSON body is absent or `reason` is null, `decision_reason` is stored as NULL. The ntfy action URLs in `section-7b.md` use simple GET/POST taps with no body, so `reason` is NULL for tap-sourced decisions; it is available for curl-based manual actions per [quick-reference.md](quick-reference.md).
 ```
 
 **Token validation:** constant-time compare against `state.config.approval.webhook_token`. Use `subtle::ConstantTimeEq` (add `subtle = "2"` to deps). Mismatch → 401 with no body content (no information about whether request_id exists). Token is a 32-byte random hex value generated at provision time, stored in `secrets.toml`.
@@ -346,7 +379,19 @@ tls_key_path  = "/etc/guardian/webhook-key.pem"
 default_timeout_hours = 12
 idempotency_window_secs = 60
 sweep_interval_secs = 60
+reminder_after_secs = 14400   # 4 hours; set to 0 to disable reminders
 ```
+
+**Notification message specs** (for both initial and reminder ntfy messages — see `section-7b.md` §13.3 for the ntfy publish format):
+
+| Trigger | ntfy title | ntfy body | Actions |
+|---|---|---|---|
+| Request submitted | `Guardian: approve frontier call?` | `[provider/model] — [last user message excerpt]` | Approve (POST /approve/{id}), Deny (POST /deny/{id}) |
+| Reminder (4 h elapsed) | `Guardian: approval still pending` | `[provider/model] submitted [X] hours ago — expires in [Y] hours` | Approve (POST /approve/{id}), Deny (POST /deny/{id}) |
+| Response submitted | `Guardian: approve LLM response?` | `[provider/model] — [response excerpt]` | Approve (POST /approve_response/{id}), Deny (POST /deny_response/{id}) |
+| Expiry | `Guardian: approval expired` | `[provider/model] — no action taken; OpenClaw received 408` | (none) |
+
+The expiry notification has no action buttons — the workflow is already closed. Its purpose is to close the loop for the operator so the expired request is not silently lost.
 
 `/etc/guardian/secrets.toml`:
 
@@ -366,41 +411,4 @@ Update OpenClaw's `openclaw.json` template to remove the "DIRECT in 7a" annotati
 
 ## 14.9 Required unit tests
 
-- `approval::tests`: full state machine — `submit_request → approve_request → ReqApproved`, waiter receives `RequestApproved`; deny with message → `ReqDenied`; 12h timeout via test-clock advance → `Expired`; concurrent `submit_request` with same content_hash within window returns same request_id with distinct receivers; approve after deny returns error (state machine refuses); restart simulation: insert pending row, drop manager, reconstruct, call `recover_on_startup`, verify ntfy re-publish attempted and pending row queryable.
-- `api::approval::tests`: valid token + valid request_id → 200 + transitions; invalid token → 401; valid token + unknown request_id → 404; valid token + wrong-phase request_id → 409.
-- `api::llm::tests`: frontier model name routes to `handle_frontier`; `CanonicalRequestBody::from_raw` correctly modifies bodies with stream true/false/missing; equivalent JSON with reordered keys produces identical canonical bytes and identical content_hash.
-
-## 14.10 Verifications
-
-End-to-end with a real frontier call:
-
-1. From OpenClaw, invoke agent with model `guardian/frontier/anthropic/claude-sonnet-4-5`. Agent thread blocks.
-2. Phone receives ntfy notification: system prompt excerpt, last user message excerpt, model, two action buttons.
-3. Tap Approve. Phone sees ack from webhook.
-4. Audit log shows: `request_received → policy_evaluated (frontier) → approval_request_submitted → approval_request_approved → upstream_requested (anthropic) → upstream_responded`.
-5. Phone receives second ntfy notification with response excerpt.
-6. Tap Approve. OpenClaw's blocked thread receives response and continues.
-7. SQLite `approvals` table: one row in phase `resp_approved` with both bodies stored.
-
-Also verify:
-
-- **Deny-request:** invoke, deny on phone. OpenClaw receives 403 with structured body.
-- **Deny-response:** invoke, approve request, deny response. OpenClaw receives synthetic 200 with denial text. Verify agent reasons appropriately.
-- **Timeout:** set `default_timeout_hours = 0.01` (36s) in test config, don't respond. OpenClaw receives 408. SQLite row in phase `expired`.
-- **Restart:** invoke, get notification, before approving `systemctl restart guardian`. Verify pending row persists with phase `req_pending`. ntfy re-publish on Guardian startup if notification predates restart by >60s. OpenClaw's connection died; fresh retry deduplicates to same row; phone approval resolves new connection.
-- **Idempotency:** invoke same body twice within 60s. Both connections wait on same approval row. Single approve resolves both.
-- **Wrong token:** `curl -X POST https://10.0.1.1:9443/approve/<id>?token=wrong -k` → 401.
-- **ntfy unreachable:** `pct stop 203`, invoke. submit_request succeeds (row persisted) but logs publish failure warning. Manual approval via direct webhook still works. Audit shows failed publish (not silent). Bring ntfy back; sweep retries publish.
-- **Canonicalization:** invoke same logical body twice — once with `{"model":"...","messages":[...]}`, once with `{"messages":[...],"model":"..."}`. Same content_hash, single approval row.
-
-## 14.11 Common failure modes
-
-- iOS doesn't auto-fire ntfy actions to self-signed HTTPS endpoints (even after CA install): user opens notification and taps action explicitly. Document in runbook. Alternative (not v1): terminate webhook TLS via Caddy on the sandbox host with Let's Encrypt against a public domain pointed at Tailscale.
-- Anthropic API version drift: pin `api_version = "2023-06-01"`; manually smoke-test before bumping.
-- Approval stuck because waiter dropped without DB write: every transition writes DB *first*, then fires waiter. DB write fails → no waiter fire → next sweep catches via `expires_at`.
-- TCP connection dies during long approval wait: TCP keepalive on the OpenClaw → Guardian socket. No middleboxes in the direct path.
-- Multiple Guardian processes: don't. SQLite WAL handles concurrent readers; approval state machine assumes single writer. systemd `Type=simple` with `RestartSec=5` doesn't overlap.
-
-## 14.12 PHASE_7C_NOTES.md
-
-End with `docs/runbooks/PHASE_7C_NOTES.md`. Capture: webhook token rotation procedure, CA cert install steps that worked on your phone OS version, any state-machine edge cases hit during testing.
+- `approval::tests`: full state machine — `submit_request → approve_request → ReqApproved`, waiter receives `RequestApproved`; deny with message → `ReqDenied`; 12h timeout via test-clock advance → `Expired`; concurrent `submit_request` with same content_hash within window returns same request_id with distinct receivers; approve after deny returns error (state machine refuses); restart simulation: insert pending row, drop manager, reconstruct, call `recover_on_startup`, verify ntfy re-
